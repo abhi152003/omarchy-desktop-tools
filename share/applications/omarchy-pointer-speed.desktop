@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Pointer Speed
+Comment=Adjust Omarchy mouse and trackpad speed
+Exec=omarchy-pointer-speed
+Icon=input-mouse
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;
+StartupWMClass=org.omarchy.PointerSpeed

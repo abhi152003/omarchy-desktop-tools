@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Pointer speed sliders for Omarchy / Hyprland.
+
+Writes a managed block in ~/.config/hypr/input.lua with per-device
+sensitivity. Everything else in that file is left alone.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
+
+INPUT_LUA = Path.home() / ".config/hypr/input.lua"
+APP_ID = "org.omarchy.PointerSpeed"
+BEGIN = "-- BEGIN omarchy-pointer-speed"
+END = "-- END omarchy-pointer-speed"
+MIN_SENS = -1.0
+MAX_SENS = 1.0
+
+
+def run_json(args: list[str]) -> object:
+    result = subprocess.run(args, check=True, capture_output=True, text=True)
+    return json.loads(result.stdout)
+
+
+def list_pointers() -> list[dict]:
+    devices = run_json(["hyprctl", "devices", "-j"])
+    mice = devices.get("mice") or []
+    if not isinstance(mice, list):
+        return []
+    return [m for m in mice if isinstance(m, dict) and m.get("name")]
+
+
+def is_trackpad(name: str) -> bool:
+    return "touchpad" in name.lower() or "trackpad" in name.lower()
+
+
+def friendly_title(name: str) -> str:
+    lower = name.lower()
+    if "touchpad" in lower or "trackpad" in lower:
+        return "Trackpad"
+    if "logitech" in lower:
+        return "Logitech mouse"
+    if lower.endswith("-mouse") or "mouse" in lower:
+        return "Mouse"
+    return name
+
+
+def parse_saved_sensitivity(text: str) -> dict[str, float]:
+    values: dict[str, float] = {}
+    pattern = re.compile(
+        r'hl\.device\(\{\s*name\s*=\s*"([^"]+)"\s*,\s*sensitivity\s*=\s*(-?[0-9.]+)'
+    )
+    for match in pattern.finditer(text):
+        values[match.group(1)] = float(match.group(2))
+    return values
+
+
+def format_device_line(name: str, sensitivity: float) -> str:
+    return f'hl.device({{ name = "{name}", sensitivity = {sensitivity:.2f} }})'
+
+
+def upsert_pointer_block(text: str, devices: list[tuple[str, float]]) -> str:
+    lines = [
+        BEGIN,
+        "-- Written by omarchy-pointer-speed. Safe to edit the numbers.",
+    ]
+    for name, sensitivity in devices:
+        lines.append(format_device_line(name, sensitivity))
+    lines.append(END)
+    block = "\n".join(lines) + "\n"
+    pattern = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.S)
+    if pattern.search(text):
+        return pattern.sub(block, text)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + "\n" + block
+
+
+def write_input_lua(devices: list[tuple[str, float]]) -> None:
+    existing = INPUT_LUA.read_text() if INPUT_LUA.exists() else ""
+    INPUT_LUA.parent.mkdir(parents=True, exist_ok=True)
+    INPUT_LUA.write_text(upsert_pointer_block(existing, devices))
+
+
+def reload_hyprland() -> str:
+    subprocess.run(["hyprctl", "reload"], check=True, capture_output=True, text=True)
+    errors = subprocess.run(
+        ["hyprctl", "configerrors"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return errors.stdout.strip()
+
+
+class PointerSpeedWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app, title="Pointer Speed")
+        self.set_default_size(520, 360)
+        self.values: dict[str, float] = {}
+        self.scales: list[Gtk.Scale] = []
+        self.reload_source: int | None = None
+        self.updating = False
+
+        toast = Adw.ToastOverlay()
+        self.toast = toast
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title="Pointer Speed",
+                subtitle="Move a slider, then try the pointer",
+            )
+        )
+        reset = Gtk.Button(label="Reset")
+        reset.add_css_class("flat")
+        reset.connect("clicked", self.on_reset)
+        header.pack_start(reset)
+        toolbar.add_top_bar(header)
+
+        self.page = Adw.PreferencesPage()
+        toolbar.set_content(self.page)
+        toast.set_child(toolbar)
+        self.set_content(toast)
+        self.refresh()
+
+    def refresh(self) -> None:
+        try:
+            pointers = list_pointers()
+        except Exception as exc:
+            group = Adw.PreferencesGroup(title="Pointer Speed")
+            group.set_description(f"Could not read devices: {exc}")
+            self.page.add(group)
+            return
+
+        saved = parse_saved_sensitivity(INPUT_LUA.read_text() if INPUT_LUA.exists() else "")
+        self.values = {}
+        self.scales = []
+        for pointer in pointers:
+            name = str(pointer["name"])
+            self.values[name] = saved.get(name, 0.0)
+
+        trackpads = [p for p in pointers if is_trackpad(str(p["name"]))]
+        mice = [p for p in pointers if not is_trackpad(str(p["name"]))]
+
+        if trackpads:
+            self.page.add(self.build_group("Trackpad", "Faster toward the right", trackpads))
+        if mice:
+            self.page.add(self.build_group("Mouse", "Faster toward the right", mice))
+        if not pointers:
+            group = Adw.PreferencesGroup(title="Pointer Speed")
+            group.set_description("No mouse or trackpad found.")
+            self.page.add(group)
+
+    def build_group(self, title: str, subtitle: str, pointers: list[dict]) -> Adw.PreferencesGroup:
+        group = Adw.PreferencesGroup(title=title, description=subtitle)
+        used_titles: dict[str, int] = {}
+        for pointer in pointers:
+            name = str(pointer["name"])
+            label = friendly_title(name)
+            used_titles[label] = used_titles.get(label, 0) + 1
+            if used_titles[label] > 1:
+                label = f"{label} ({used_titles[label]})"
+
+            row = Adw.ActionRow(title=label, subtitle=name)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, MIN_SENS, MAX_SENS, 0.05)
+            scale.set_value(self.values.get(name, 0.0))
+            scale.set_draw_value(True)
+            scale.set_value_pos(Gtk.PositionType.RIGHT)
+            scale.set_size_request(220, -1)
+            scale.set_hexpand(True)
+            scale.add_mark(0.0, Gtk.PositionType.BOTTOM, "0")
+            scale.connect("value-changed", self.on_scale_changed, name)
+            self.scales.append(scale)
+            row.add_suffix(scale)
+            row.set_activatable_widget(scale)
+            group.add(row)
+        return group
+
+    def on_scale_changed(self, scale: Gtk.Scale, name: str) -> None:
+        if self.updating:
+            return
+        self.values[name] = scale.get_value()
+        self.schedule_apply()
+
+    def on_reset(self, *_args) -> None:
+        self.updating = True
+        for name in list(self.values):
+            self.values[name] = 0.0
+        for scale in self.scales:
+            scale.set_value(0.0)
+        self.updating = False
+        self.schedule_apply()
+        self.toast.add_toast(Adw.Toast(title="Pointer speed reset to default"))
+
+    def schedule_apply(self) -> None:
+        if self.reload_source is not None:
+            GLib.source_remove(self.reload_source)
+        self.reload_source = GLib.timeout_add(250, self.apply)
+
+    def apply(self) -> bool:
+        self.reload_source = None
+        devices = sorted(self.values.items())
+        try:
+            write_input_lua(devices)
+            errors = reload_hyprland()
+        except Exception as exc:
+            self.toast.add_toast(Adw.Toast(title=f"Failed: {exc}"))
+            return False
+        if errors:
+            self.toast.add_toast(Adw.Toast(title=f"Hyprland error: {errors}"))
+        return False
+
+
+class PointerSpeedApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID)
+        self.connect("activate", self.on_activate)
+
+    def on_activate(self, _app) -> None:
+        window = PointerSpeedWindow(self)
+        window.present()
+
+
+def main() -> int:
+    Adw.init()
+    return PointerSpeedApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

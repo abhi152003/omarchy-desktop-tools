@@ -1,0 +1,34 @@
+{
+  "setup.monitors": {
+    "icon": "󰍹",
+    "label": "Monitors",
+    "aliases": ["display", "displays", "layout"],
+    "description": "Arrange displays visually"
+  },
+  "setup.monitors.layout": {
+    "icon": "󰍺",
+    "label": "Arrange Displays",
+    "action": "uwsm-app -- omarchy-monitor-layout"
+  },
+  "setup.monitors.edit": {
+    "icon": "",
+    "label": "Edit Config",
+    "action": "omarchy-launch-config-editor \"$HOME/.config/hypr/monitors.lua\""
+  },
+  "setup.input": {
+    "icon": "",
+    "label": "Input",
+    "aliases": ["pointer", "mouse", "trackpad", "sensitivity"],
+    "description": "Pointer speed and input config"
+  },
+  "setup.input.pointer": {
+    "icon": "󰍽",
+    "label": "Pointer Speed",
+    "action": "uwsm-app -- omarchy-pointer-speed"
+  },
+  "setup.input.edit": {
+    "icon": "",
+    "label": "Edit Config",
+    "action": "omarchy-launch-config-editor \"$HOME/.config/hypr/input.lua\""
+  }
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Monitor Layout
+Comment=Arrange Omarchy displays
+Exec=omarchy-monitor-layout
+Icon=preferences-desktop-display
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;
+StartupWMClass=org.omarchy.MonitorLayout

@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Visual monitor arrangement for Omarchy / Hyprland.
+
+Writes ~/.config/hypr/monitors.lua. The laptop stays at 0x0 so unplugging
+HDMI still works. Externals are placed with auto-left/right/up/down.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+MONITORS_LUA = Path.home() / ".config/hypr/monitors.lua"
+APP_ID = "org.omarchy.MonitorLayout"
+
+POSITIONS = (
+    ("auto-up", "Above", 0, 1),
+    ("auto-left", "Left", 1, 0),
+    ("auto-right", "Right", 1, 2),
+    ("auto-down", "Below", 2, 1),
+)
+
+
+def run_json(args: list[str]) -> object:
+    result = subprocess.run(args, check=True, capture_output=True, text=True)
+    return json.loads(result.stdout)
+
+
+def laptop_output() -> str | None:
+    try:
+        result = subprocess.run(
+            ["omarchy", "hyprland", "monitor", "laptop"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    name = result.stdout.strip()
+    return name or None
+
+
+def list_monitors() -> list[dict]:
+    return run_json(["hyprctl", "monitors", "-j"])
+
+
+def infer_position(anchor: dict, other: dict) -> str | None:
+    ax, ay = int(anchor["x"]), int(anchor["y"])
+    aw, ah = int(anchor["width"]), int(anchor["height"])
+    ox, oy = int(other["x"]), int(other["y"])
+    ow, oh = int(other["width"]), int(other["height"])
+
+    if ox + ow <= ax:
+        return "auto-left"
+    if ox >= ax + aw:
+        return "auto-right"
+    if oy + oh <= ay:
+        return "auto-up"
+    if oy >= ay + ah:
+        return "auto-down"
+    return None
+
+
+def read_scales(text: str) -> tuple[str, str]:
+    gdk = re.search(r"omarchy_gdk_scale\s*=\s*([0-9.]+)", text)
+    mon = re.search(r"omarchy_monitor_scale\s*=\s*([0-9.]+)", text)
+    return (gdk.group(1) if gdk else "1", mon.group(1) if mon else "1")
+
+
+def write_monitors_lua(anchor_name: str, placements: dict[str, str]) -> None:
+    existing = MONITORS_LUA.read_text() if MONITORS_LUA.exists() else ""
+    gdk_scale, mon_scale = read_scales(existing)
+
+    lines = [
+        "-- See https://wiki.hypr.land/Configuring/Basics/Monitors/",
+        "-- List current monitors and supported resolutions with: hyprctl monitors all",
+        "-- This file is also written by omarchy-monitor-layout.",
+        "",
+        f"local omarchy_gdk_scale = {gdk_scale}",
+        f"local omarchy_monitor_scale = {mon_scale}",
+        "",
+        'hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))',
+        "",
+        "-- Laptop stays at the origin so it still works when HDMI is unplugged.",
+        f'hl.monitor({{ output = "{anchor_name}", mode = "preferred", position = "0x0", scale = omarchy_monitor_scale }})',
+    ]
+
+    for name, position in placements.items():
+        lines.append(
+            f'hl.monitor({{ output = "{name}", mode = "preferred", position = "{position}", scale = omarchy_monitor_scale }})'
+        )
+
+    lines.append("")
+    MONITORS_LUA.parent.mkdir(parents=True, exist_ok=True)
+    MONITORS_LUA.write_text("\n".join(lines))
+
+
+def reload_hyprland() -> str:
+    subprocess.run(["hyprctl", "reload"], check=True, capture_output=True, text=True)
+    errors = subprocess.run(
+        ["hyprctl", "configerrors"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return errors.stdout.strip()
+
+
+def monitor_label(mon: dict) -> str:
+    model = (mon.get("model") or mon.get("description") or mon["name"]).strip()
+    return f"{model}\n{mon['width']}×{mon['height']}"
+
+
+class MonitorLayoutWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app, title="Monitor Layout")
+        self.set_default_size(520, 420)
+        self.anchor: dict | None = None
+        self.externals: list[dict] = []
+        self.selected_external: dict | None = None
+        self.current_position: str | None = None
+        self.pos_buttons: dict[str, Gtk.Button] = {}
+
+        toast = Adw.ToastOverlay()
+        self.toast = toast
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle(title="Monitor Layout", subtitle="Click where the other screen sits"))
+        toolbar.add_top_bar(header)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(16)
+        box.set_margin_bottom(20)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+
+        self.status = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.status.add_css_class("dim-label")
+        box.append(self.status)
+
+        self.external_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.external_row.set_halign(Gtk.Align.CENTER)
+        self.external_combo = Gtk.DropDown()
+        self.external_combo.set_visible(False)
+        self.external_combo.connect("notify::selected", self.on_external_changed)
+        self.external_row.append(Gtk.Label(label="External:"))
+        self.external_row.append(self.external_combo)
+        box.append(self.external_row)
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True, row_homogeneous=True)
+        grid.set_halign(Gtk.Align.CENTER)
+
+        for key, label, row, col in POSITIONS:
+            button = Gtk.Button(label=label)
+            button.add_css_class("pos-btn")
+            button.set_hexpand(True)
+            button.set_vexpand(True)
+            button.connect("clicked", self.on_position_clicked, key)
+            grid.attach(button, col, row, 1, 1)
+            self.pos_buttons[key] = button
+
+        self.anchor_card = Gtk.Label(justify=Gtk.Justification.CENTER)
+        self.anchor_card.add_css_class("monitor-card")
+        self.anchor_card.set_hexpand(True)
+        self.anchor_card.set_vexpand(True)
+        grid.attach(self.anchor_card, 1, 1, 1, 1)
+        box.append(grid)
+
+        hint = Gtk.Label(
+            label="Laptop stays put. Only the other display moves.",
+            wrap=True,
+            justify=Gtk.Justification.CENTER,
+        )
+        hint.add_css_class("dim-label")
+        box.append(hint)
+
+        toolbar.set_content(box)
+        toast.set_child(toolbar)
+        self.set_content(toast)
+        self.apply_css()
+        self.refresh()
+
+    def apply_css(self) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(
+            b"""
+            .monitor-card {
+              padding: 18px 16px;
+              border-radius: 12px;
+              background: alpha(@accent_bg_color, 0.18);
+              font-weight: 600;
+            }
+            .pos-btn {
+              min-width: 96px;
+              min-height: 56px;
+            }
+            .pos-btn.suggested-action {
+              font-weight: 600;
+            }
+            """
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def refresh(self) -> None:
+        try:
+            monitors = [m for m in list_monitors() if not m.get("disabled")]
+        except Exception as exc:
+            self.status.set_text(f"Could not read monitors: {exc}")
+            return
+
+        if not monitors:
+            self.status.set_text("No monitors found.")
+            return
+
+        laptop = laptop_output()
+        self.anchor = next((m for m in monitors if m["name"] == laptop), monitors[0])
+        self.externals = [m for m in monitors if m["name"] != self.anchor["name"]]
+
+        self.anchor_card.set_text(f"{self.anchor['name']}\n{monitor_label(self.anchor)}")
+
+        if not self.externals:
+            self.status.set_text("Only the laptop display is connected.")
+            self.external_row.set_visible(False)
+            for button in self.pos_buttons.values():
+                button.set_sensitive(False)
+            return
+
+        self.external_row.set_visible(len(self.externals) > 1)
+        names = Gtk.StringList.new([f"{m['name']} · {m.get('model') or m['name']}" for m in self.externals])
+        self.external_combo.set_model(names)
+        self.selected_external = self.externals[0]
+        self.external_combo.set_selected(0)
+        self.update_selection()
+
+    def on_external_changed(self, *_args) -> None:
+        index = self.external_combo.get_selected()
+        if 0 <= index < len(self.externals):
+            self.selected_external = self.externals[index]
+            self.update_selection()
+
+    def update_selection(self) -> None:
+        if not self.anchor or not self.selected_external:
+            return
+        self.current_position = infer_position(self.anchor, self.selected_external)
+        ext = self.selected_external
+        where = {
+            "auto-left": "to the left",
+            "auto-right": "to the right",
+            "auto-up": "above",
+            "auto-down": "below",
+        }.get(self.current_position or "", "next to")
+        self.status.set_text(f"{ext.get('model') or ext['name']} is {where} the laptop.")
+        for key, button in self.pos_buttons.items():
+            if key == self.current_position:
+                button.add_css_class("suggested-action")
+            else:
+                button.remove_css_class("suggested-action")
+
+    def on_position_clicked(self, _button: Gtk.Button, position: str) -> None:
+        if not self.anchor or not self.selected_external:
+            return
+
+        placements = {}
+        for mon in self.externals:
+            if mon["name"] == self.selected_external["name"]:
+                placements[mon["name"]] = position
+            else:
+                placements[mon["name"]] = infer_position(self.anchor, mon) or "auto-right"
+
+        try:
+            write_monitors_lua(self.anchor["name"], placements)
+            errors = reload_hyprland()
+        except Exception as exc:
+            self.toast.add_toast(Adw.Toast(title=f"Failed: {exc}"))
+            return
+
+        if errors:
+            self.toast.add_toast(Adw.Toast(title=f"Hyprland error: {errors}"))
+            return
+
+        GLib.timeout_add(200, self.after_apply)
+        label = next(name for key, name, *_ in POSITIONS if key == position)
+        self.toast.add_toast(Adw.Toast(title=f"Moved display {label.lower()}"))
+
+    def after_apply(self) -> bool:
+        self.refresh()
+        return False
+
+
+class MonitorLayoutApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID)
+        self.connect("activate", self.on_activate)
+
+    def on_activate(self, _app) -> None:
+        window = MonitorLayoutWindow(self)
+        window.present()
+
+
+def main() -> int:
+    Adw.init()
+    return MonitorLayoutApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
